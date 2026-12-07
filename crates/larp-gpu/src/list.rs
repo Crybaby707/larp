@@ -118,6 +118,9 @@ struct List {
     /// Commands recorded and not yet run on the host list ([`with_state`],
     /// `LARP_DEFER_RECORD`), in order.
     queued: std::sync::Mutex<Vec<Op>>,
+    /// A worker is asked to run the queue (`LARP_DEFER_RECORD=worker`),
+    /// holding a reference to the list until it has.
+    scheduled: std::sync::atomic::AtomicBool,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -199,34 +202,185 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let queued = unsafe { &(*this.cast::<List>()).queued };
     queued.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    if !crate::perf_flags::defer_lazy() {
+    if crate::perf_flags::defer_worker() {
+        workers::schedule(this);
+    } else if !crate::perf_flags::defer_lazy() {
         drain(this);
+    }
+}
+
+/// The threads that run the title lists' queues (`LARP_DEFER_RECORD=worker`)
+/// while the title records on.
+mod workers {
+    use super::{List, This};
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering::{AcqRel, Release};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Pool {
+        lists: Mutex<VecDeque<usize>>,
+        wake: Condvar,
+    }
+
+    fn pool() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let count = std::env::var("LARP_DEFER_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| (1..=16).contains(&n))
+                .unwrap_or(4);
+            tracing::info!(count, "perf: workers running the title lists' queues (LARP_DEFER_WORKERS)");
+            for i in 0..count {
+                let _ = std::thread::Builder::new()
+                    .name(format!("larp: list worker {i}"))
+                    .spawn(run);
+            }
+            Pool { lists: Mutex::new(VecDeque::new()), wake: Condvar::new() }
+        })
+    }
+
+    /// `this` has commands queued: a worker runs them, unless one is asked
+    /// to already (it runs all queued by the time it takes the list).
+    pub(super) fn schedule(this: This) {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        if list.scheduled.swap(true, AcqRel) {
+            return;
+        }
+        // The worker's reference: the list lives until its queue has run.
+        crate::object::add_ref(this);
+        let pool = pool();
+        pool.lists.lock().unwrap_or_else(|e| e.into_inner()).push_back(this as usize);
+        pool.wake.notify_one();
+    }
+
+    fn run() {
+        larp_tracy::title_thread_name("larp: list worker");
+        let pool = pool();
+        loop {
+            let this = {
+                let mut lists = pool.lists.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(l) = lists.pop_front() {
+                        break l;
+                    }
+                    lists = pool.wake.wait(lists).unwrap_or_else(|e| e.into_inner());
+                }
+            } as This;
+            // SAFETY: the reference taken at `schedule` keeps it.
+            let list = unsafe { &*this.cast::<List>() };
+            // Cleared first: a command queued from here on asks again.
+            list.scheduled.store(false, Release);
+            super::run_queue(this, false);
+            crate::object::release_boxed::<List>(this);
+        }
     }
 }
 
 /// Runs the commands queued on a title list ([`with_state`]), in order:
 /// before anything reads or records its host list but through the queue.
+/// With workers, waits for one running the list's queue.
+#[track_caller]
 pub(crate) fn drain(this: This) {
     if this.is_null() || !crate::perf_flags::defer_record() {
         return;
     }
-    let Some(list) = host_list_raw(this) else { return };
+    if crate::perf_flags::defer_worker() {
+        let started = std::time::Instant::now();
+        if let Some((blocked, ran)) = run_queue(this, true) {
+            syncs::note(std::panic::Location::caller(), blocked, ran, started.elapsed());
+        }
+    } else {
+        run_queue(this, false);
+    }
+}
+
+/// Runs what is queued on `this`, taking the queue under the state's lock
+/// (so a worker's batch and a caller's never pass each other). With
+/// `timed`: whether the lock was held by another (a worker) and how many
+/// commands this caller ran, if either.
+fn run_queue(this: This, timed: bool) -> Option<(bool, usize)> {
     // SAFETY: the title passes one of our lists.
     let title = unsafe { &*this.cast::<List>() };
+    let (mut state, blocked) = match title.state.try_lock() {
+        Ok(s) => (s, false),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+        Err(std::sync::TryLockError::WouldBlock) => (title.state.lock().unwrap_or_else(|e| e.into_inner()), true),
+    };
+    let mut ran = 0;
     loop {
         let ops = std::mem::take(&mut *title.queued.lock().unwrap_or_else(|e| e.into_inner()));
         if ops.is_empty() {
-            return;
+            break;
         }
-        let mut state = title.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = host_list_raw(this) else { break };
+        ran += ops.len();
         for op in ops {
             op(list, &mut state);
         }
+    }
+    (timed && (blocked || ran != 0)).then_some((blocked, ran))
+}
+
+/// Where the title's threads wait for the queue of a list (workers on):
+/// by the call that needed it.
+mod syncs {
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// By caller: calls, those that waited on a worker, commands run by the
+    /// caller, microseconds.
+    static SEEN: Mutex<Option<HashMap<(&'static str, u32), [u64; 4]>>> = Mutex::new(None);
+
+    pub(super) fn note(at: &'static Location<'static>, blocked: bool, ran: usize, took: Duration) {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let e = seen.get_or_insert_with(HashMap::new).entry((at.file(), at.line())).or_default();
+        e[0] += 1;
+        e[1] += u64::from(blocked);
+        e[2] += ran as u64;
+        e[3] += took.as_micros() as u64;
+    }
+
+    pub(crate) fn report(frames: f64) {
+        let Some(seen) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let mut v: Vec<_> = seen.into_iter().collect();
+        v.sort_by_key(|(_, e)| std::cmp::Reverse(e[3]));
+        let f = frames.max(1.0);
+        let total: u64 = v.iter().map(|(_, e)| e[3]).sum();
+        let lines: Vec<String> = v
+            .iter()
+            .take(12)
+            .map(|((file, line), e)| {
+                let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                format!(
+                    "{file}:{line} {:.3} ms ({:.1} calls, {:.1} waited, {:.1} commands run)",
+                    e[3] as f64 / 1000.0 / f,
+                    e[0] as f64 / f,
+                    e[1] as f64 / f,
+                    e[2] as f64 / f
+                )
+            })
+            .collect();
+        tracing::info!(
+            "list queues (LARP_DEFER_RECORD=worker), per frame: title threads waited {:.3} ms in all; {}",
+            total as f64 / 1000.0 / f,
+            lines.join("; ")
+        );
+    }
+}
+
+pub(crate) fn sync_report(frames: f64) {
+    if crate::perf_flags::defer_worker() {
+        syncs::report(frames);
     }
 }
 
 /// [`with_state`] at once, after what is queued: for a call whose answer
 /// the title waits for, or that reads the title's memory as it runs.
+#[track_caller]
 pub(crate) fn with_state_now(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     drain(this);
     let Some(list) = host_list_raw(this) else { return };
@@ -274,6 +428,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU: what is
 /// queued on it run first ([`drain`]).
+#[track_caller]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     drain(this);
     host_list_raw(this)
@@ -987,6 +1142,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         queued: Default::default(),
+        scheduled: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
@@ -1036,7 +1192,13 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    if crate::perf_flags::defer_worker() {
+        // Queued: the submission runs what is left ([`detach`]).
+        with_state(this, |host, _| {
+            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+            host.close();
+        });
+    } else if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }

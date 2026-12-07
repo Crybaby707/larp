@@ -78,9 +78,10 @@ fn defer_mode() -> u8 {
         let mode = match std::env::var("LARP_DEFER_RECORD").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("1" | "on") => 1,
             Some("2" | "lazy") => 2,
+            Some("3" | "worker") => 3,
             _ => 0,
         };
-        tracing::info!(mode, "perf: title commands through a queue on their list (LARP_DEFER_RECORD; 1 at once, 2 lazy)");
+        tracing::info!(mode, "perf: title commands through a queue on their list (LARP_DEFER_RECORD; 1 at once, 2 lazy, 3 workers)");
         mode
     })
 }
@@ -91,6 +92,13 @@ pub(crate) fn defer_record() -> bool {
 
 pub(crate) fn defer_lazy() -> bool {
     defer_mode() == 2
+}
+
+/// `worker`: the queues run on workers of their own (`crate::list`); the
+/// title waits only where it reads a list (a barrier, a copy, the
+/// submission).
+pub(crate) fn defer_worker() -> bool {
+    defer_mode() == 3
 }
 
 #[cfg(test)]
