@@ -1495,8 +1495,17 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    if crate::perf_flags::defer_record() {
+        // Handles and numbers only: through the queue.
+        let (dst, src) = (dst as usize, src as usize);
+        with_state(this, move |list, _| copy_buffer_region_on(list, dst as This, dst_offset, src as This, src_offset, len));
+    } else if let Some(list) = host_list(this) {
+        copy_buffer_region_on(list, dst, dst_offset, src, src_offset, len);
+    }
+}
+
+fn copy_buffer_region_on(list: &crate::host::HostList, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
         && !copy_owned(list, to as u64, from as u64, len)
@@ -1521,9 +1530,15 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    let Some(list) = host_list(this) else {
-        return;
-    };
+    if crate::perf_flags::defer_record() {
+        let (dst, src) = (dst as usize, src as usize);
+        with_state(this, move |list, _| copy_resource_on(list, dst as This, src as This));
+    } else if let Some(list) = host_list(this) {
+        copy_resource_on(list, dst, src);
+    }
+}
+
+fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1580,13 +1595,41 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    if !crate::perf_flags::defer_record() {
+        if let Some(list) = host_list(this) {
+            copy_texture_region_on(list, dst, x, y, z, src, source_box);
+        }
+        return;
+    }
+    // The locations and the box are the title's memory for the call only:
+    // copied, and the copy recorded through the queue.
+    // SAFETY: the title passes both locations and the box (null is tolerated).
+    let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+        return;
+    };
+    let source_box = unsafe { source_box.as_ref() }.copied();
+    let args = Carried((dst, src, source_box));
+    with_state(this, move |list, _| {
+        let (dst, src, source_box) = args.take();
+        let b = source_box.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        copy_texture_region_on(list, &dst, x, y, z, &src, b);
+    });
+}
+
+fn copy_texture_region_on(
+    list: &crate::host::HostList,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
-        src.as_ref()
-    }) else {
+    let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
         return;
     };
     let Some(to) = crate::resource::host_resource(dst.resource) else {
