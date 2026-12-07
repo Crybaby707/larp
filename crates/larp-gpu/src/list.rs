@@ -117,7 +117,10 @@ struct List {
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     /// Commands recorded and not yet run on the host list ([`with_state`],
     /// `LARP_DEFER_RECORD`), in order.
-    queued: std::sync::Mutex<Vec<Op>>,
+    queued: Queue<Op>,
+    /// Title objects the queued commands name, a reference each, kept until
+    /// the list is reset or freed ([`Kept`]).
+    kept: Kept,
     /// A worker is asked to run the queue (`LARP_DEFER_RECORD=worker`),
     /// holding a reference to the list until it has.
     scheduled: std::sync::atomic::AtomicBool,
@@ -201,11 +204,150 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     }
     // SAFETY: the title passes one of our lists.
     let queued = unsafe { &(*this.cast::<List>()).queued };
-    queued.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    let len = queued.push(Box::new(f));
     if crate::perf_flags::defer_worker() {
         workers::schedule(this);
-    } else if !crate::perf_flags::defer_lazy() {
+        // Backpressure: a title thread that records faster than the workers
+        // run its list stops and runs the queue itself (counted by this
+        // line in the "list queues" report), so a queue never holds more
+        // than `QUEUE_LIMIT` commands.
+        if len >= QUEUE_LIMIT {
+            drain(this);
+        }
+    } else if !crate::perf_flags::defer_lazy() || len >= QUEUE_LIMIT {
         drain(this);
+    }
+}
+
+/// The most commands a list's queue holds before the recording thread runs
+/// it itself ([`with_state`]): about two heavy frames of one list.
+pub(crate) const QUEUE_LIMIT: usize = 16 * 1024;
+
+/// A list's queue of commands ([`with_state`]): pushed by the recording
+/// thread, taken whole by whoever runs it, under the list's state lock
+/// ([`Queue::run`]) so batches run in the order they were queued.
+pub(crate) struct Queue<T> {
+    items: std::sync::Mutex<Vec<T>>,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Queue { items: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
+impl<T> Queue<T> {
+    /// Queues `item`; the queue's length after it.
+    pub(crate) fn push(&self, item: T) -> usize {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.push(item);
+        let len = items.len();
+        drop(items);
+        stats::queued(len);
+        len
+    }
+
+    /// Runs what is queued, batch by batch, holding `state` throughout: a
+    /// batch taken by one runner never passes another's. `run` gets each
+    /// batch and says whether to go on (a batch it refuses is dropped).
+    /// Whether `state` was held by another runner when asked, and how many
+    /// items this call ran.
+    pub(crate) fn run<S>(&self, state: &std::sync::Mutex<S>, mut run: impl FnMut(&mut S, Vec<T>) -> bool) -> (bool, usize) {
+        let (mut state, blocked) = match state.try_lock() {
+            Ok(s) => (s, false),
+            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+            Err(std::sync::TryLockError::WouldBlock) => (state.lock().unwrap_or_else(|e| e.into_inner()), true),
+        };
+        let mut ran = 0;
+        loop {
+            let items = std::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
+            if items.is_empty() {
+                break;
+            }
+            ran += items.len();
+            if !run(&mut state, items) {
+                break;
+            }
+        }
+        (blocked, ran)
+    }
+}
+
+/// Title objects that queued commands name (pipelines, heaps, command
+/// signatures, the resources of copies and clears), a reference each taken
+/// as the title records: a command run later by a worker never names an
+/// object the title has released meanwhile. Released when the list is
+/// reset (after its queue has run) or freed.
+#[derive(Default)]
+pub(crate) struct Kept(std::sync::Mutex<Vec<usize>>);
+
+impl Kept {
+    /// Takes a reference to each object of `objects` (null ones skipped).
+    pub(crate) fn keep(&self, objects: &[This]) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &o in objects.iter().filter(|o| !o.is_null()) {
+            // The same object again (a pipeline set draw after draw): one
+            // reference answers for both.
+            if kept.last() == Some(&(o as usize)) {
+                continue;
+            }
+            object::add_ref(o);
+            kept.push(o as usize);
+        }
+    }
+
+    /// Releases every reference taken, through each object's own release
+    /// (the last one frees it).
+    pub(crate) fn release_all(&self) {
+        let kept = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for o in kept {
+            let o = o as This;
+            // SAFETY: one of our objects, alive by the reference taken in
+            // `keep`; slot 2 of every object's table is its release.
+            let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*o).table().add(2)) };
+            release(o);
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// With `LARP_DEFER_RECORD`: a reference to each of `objects` for as long as
+/// the list's queued commands may name them ([`Kept`]).
+fn keep(this: This, objects: &[This]) {
+    if crate::perf_flags::defer_record() && !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        unsafe { &(*this.cast::<List>()).kept }.keep(objects);
+    }
+}
+
+/// How the queues ran (`LARP_DEFER_RECORD=worker`), for the "list queues"
+/// report: the longest queue seen and the workers' busy time.
+mod stats {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static BUSY_US: AtomicU64 = AtomicU64::new(0);
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn queued(len: usize) {
+        LONGEST.fetch_max(len as u64, Relaxed);
+    }
+
+    pub(super) fn worker_ran(took: std::time::Duration) {
+        BUSY_US.fetch_add(took.as_micros() as u64, Relaxed);
+        RUNS.fetch_add(1, Relaxed);
+    }
+
+    /// Longest queue, worker busy microseconds and worker runs since the
+    /// last call.
+    pub(super) fn take() -> (u64, u64, u64) {
+        (LONGEST.swap(0, Relaxed), BUSY_US.swap(0, Relaxed), RUNS.swap(0, Relaxed))
     }
 }
 
@@ -272,7 +414,9 @@ mod workers {
             let list = unsafe { &*this.cast::<List>() };
             // Cleared first: a command queued from here on asks again.
             list.scheduled.store(false, Release);
+            let started = std::time::Instant::now();
             super::run_queue(this, false);
+            super::stats::worker_ran(started.elapsed());
             crate::object::release_boxed::<List>(this);
         }
     }
@@ -303,23 +447,13 @@ pub(crate) fn drain(this: This) {
 fn run_queue(this: This, timed: bool) -> Option<(bool, usize)> {
     // SAFETY: the title passes one of our lists.
     let title = unsafe { &*this.cast::<List>() };
-    let (mut state, blocked) = match title.state.try_lock() {
-        Ok(s) => (s, false),
-        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
-        Err(std::sync::TryLockError::WouldBlock) => (title.state.lock().unwrap_or_else(|e| e.into_inner()), true),
-    };
-    let mut ran = 0;
-    loop {
-        let ops = std::mem::take(&mut *title.queued.lock().unwrap_or_else(|e| e.into_inner()));
-        if ops.is_empty() {
-            break;
-        }
-        let Some(list) = host_list_raw(this) else { break };
-        ran += ops.len();
+    let (blocked, ran) = title.queued.run(&title.state, |state, ops| {
+        let Some(list) = host_list_raw(this) else { return false };
         for op in ops {
-            op(list, &mut state);
+            op(list, state);
         }
-    }
+        true
+    });
     (timed && (blocked || ran != 0)).then_some((blocked, ran))
 }
 
@@ -364,8 +498,12 @@ mod syncs {
                 )
             })
             .collect();
+        let (longest, busy, runs) = super::stats::take();
         tracing::info!(
-            "list queues (LARP_DEFER_RECORD=worker), per frame: title threads waited {:.3} ms in all; {}",
+            "list queues (LARP_DEFER_RECORD=worker), per frame: workers busy {:.3} ms in all over {:.1} runs, longest queue {longest} commands (limit {}); title threads waited {:.3} ms in all; {}",
+            busy as f64 / 1000.0 / f,
+            runs as f64 / f,
+            super::QUEUE_LIMIT,
             total as f64 / 1000.0 / f,
             lines.join("; ")
         );
@@ -1142,6 +1280,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         queued: Default::default(),
+        kept: Default::default(),
         scheduled: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
@@ -1208,8 +1347,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    // What the last recording queued, run before the list is cleared.
+    // What the last recording queued, run before the list is cleared; then
+    // the objects its commands named are let go.
     drain(this);
+    // SAFETY: the title passes one of our lists.
+    unsafe { &(*this.cast::<List>()).kept }.release_all();
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
@@ -1497,6 +1639,7 @@ extern "system" fn copy_buffer_region(
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if crate::perf_flags::defer_record() {
         // Handles and numbers only: through the queue.
+        keep(this, &[dst, src]);
         let (dst, src) = (dst as usize, src as usize);
         with_state(this, move |list, _| copy_buffer_region_on(list, dst as This, dst_offset, src as This, src_offset, len));
     } else if let Some(list) = host_list(this) {
@@ -1531,6 +1674,7 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     if crate::perf_flags::defer_record() {
+        keep(this, &[dst, src]);
         let (dst, src) = (dst as usize, src as usize);
         with_state(this, move |list, _| copy_resource_on(list, dst as This, src as This));
     } else if let Some(list) = host_list(this) {
@@ -1608,6 +1752,7 @@ extern "system" fn copy_texture_region(
         return;
     };
     let source_box = unsafe { source_box.as_ref() }.copied();
+    keep(this, &[dst.resource, src.resource]);
     let args = Carried((dst, src, source_box));
     with_state(this, move |list, _| {
         let (dst, src, source_box) = args.take();
@@ -2055,6 +2200,7 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles.
         unsafe { std::slice::from_raw_parts(rects, count as usize) }.to_vec()
     });
+    keep(this, &[record.resource]);
     let record = Carried(record);
     with_state(this, move |list, _| clear_rtv_on(list, record.take(), &color, count, rects.as_deref()));
 }
@@ -2116,6 +2262,7 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles.
         unsafe { std::slice::from_raw_parts(rects, count as usize) }.to_vec()
     });
+    keep(this, &[record.resource]);
     let record = Carried(record);
     with_state(this, move |list, _| clear_dsv_on(list, record.take(), flags, depth, stencil, count, rects.as_deref()));
 }
@@ -2334,6 +2481,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    keep(this, &[pipeline]);
     let pipeline = Carried(pipeline);
     with_state(this, move |_, state| state.set_pipeline(pipeline.take()));
 }
@@ -2461,7 +2609,9 @@ mod state {
         with_state(this, move |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        let heaps = super::Carried(items(heaps, count).to_vec());
+        let heaps = items(heaps, count).to_vec();
+        super::keep(this, &heaps);
+        let heaps = super::Carried(heaps);
         with_state(this, move |_, s| s.set_heaps(&heaps.take()));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
@@ -2730,6 +2880,7 @@ extern "system" fn execute_indirect(
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let counted = !count.is_null();
+    keep(this, &[signature]);
     let signature = signature as usize;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -3327,6 +3478,7 @@ mod pix_table_tests {
             newer: [0; 256],
             uploads: Default::default(),
             queued: Default::default(),
+            kept: Default::default(),
             scheduled: Default::default(),
             host: Some(host),
             state: Default::default(),
@@ -3568,5 +3720,112 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::{Kept, Queue};
+    use crate::object::{self, Object, Table, This};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A producer that records faster than two runners take its queue, with
+    /// the producer running the queue itself at a limit (as `with_state`
+    /// does): every item runs once, in the order queued, and the queue never
+    /// grows past the limit.
+    #[test]
+    fn queue_keeps_order_and_stays_bounded_under_a_fast_producer() {
+        const ITEMS: u64 = 200_000;
+        const LIMIT: usize = 64;
+        let queue = Arc::new(Queue::<u64>::default());
+        let ran = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let run = |queue: &Queue<u64>, ran: &Mutex<Vec<u64>>| {
+            queue.run(ran, |ran, items| {
+                ran.extend(items);
+                true
+            });
+        };
+        let runners: Vec<_> = (0..2)
+            .map(|_| {
+                let (queue, ran, done) = (queue.clone(), ran.clone(), done.clone());
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        run(&queue, &ran);
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        let mut longest = 0;
+        for i in 0..ITEMS {
+            let len = queue.push(i);
+            longest = longest.max(len);
+            if len >= LIMIT {
+                run(&queue, &ran);
+            }
+        }
+        done.store(true, Ordering::Release);
+        for r in runners {
+            r.join().unwrap();
+        }
+        run(&queue, &ran);
+        assert!(longest <= LIMIT, "queue grew to {longest}");
+        let ran = ran.lock().unwrap();
+        assert_eq!(ran.len() as u64, ITEMS);
+        assert!(ran.iter().copied().eq(0..ITEMS), "items ran out of order");
+    }
+
+    /// A batch the runner refuses (no host list) is dropped, and what was
+    /// queued after it still runs on the next call.
+    #[test]
+    fn a_refused_batch_is_dropped_and_the_queue_goes_on() {
+        let queue = Queue::<u32>::default();
+        let state = Mutex::new(Vec::new());
+        queue.push(1);
+        queue.push(2);
+        assert_eq!(queue.run(&state, |_, _| false), (false, 2));
+        queue.push(3);
+        queue.run(&state, |s, items| {
+            s.extend(items);
+            true
+        });
+        assert_eq!(*state.lock().unwrap(), [3]);
+    }
+
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+    static LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    extern "system" fn counted_release(this: This) -> u32 {
+        RELEASES.fetch_add(1, Ordering::SeqCst);
+        let left = object::release(this);
+        LEFT.store(left as usize, Ordering::SeqCst);
+        left
+    }
+
+    static COUNTED: Table<3> = Table([std::ptr::null(), std::ptr::null(), counted_release as *const ()]);
+
+    /// An object a queued command names outlives the title's release of it
+    /// until the list lets it go: `Kept` holds one reference (however often
+    /// the object is named in a row) and gives it back through the object's
+    /// own release.
+    #[test]
+    fn kept_objects_outlive_the_title_release_until_let_go() {
+        let object = Box::new(Object::new(&COUNTED));
+        let o: This = &*object;
+        assert_eq!(object::add_ref(o), 1); // the title's reference
+        let kept = Kept::default();
+        kept.keep(&[o, o, std::ptr::null()]);
+        kept.keep(&[o]);
+        // The title releases its own: the list's reference keeps it.
+        assert_eq!(object::release(o), 1);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+        kept.release_all();
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+        // Nothing left to let go, also when the list is freed.
+        drop(kept);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
     }
 }
