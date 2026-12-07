@@ -1983,6 +1983,7 @@ extern "system" fn resolve(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct Rect {
     left: i32,
     top: i32,
@@ -1998,24 +1999,40 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-    else {
+    // The view's record and the call's values are taken now (the title may
+    // write the view again once the call returns); the clear is queued.
+    let Some(record) = crate::descriptor::rtv_record(handle) else {
         return;
     };
+    // SAFETY: the title passes four floats (null is tolerated).
+    let Some(&color) = (unsafe { color.as_ref() }) else {
+        return;
+    };
+    let rects: Option<Vec<Rect>> = (count > 0 && !rects.is_null()).then(|| {
+        // SAFETY: the title passes `count` rectangles.
+        unsafe { std::slice::from_raw_parts(rects, count as usize) }.to_vec()
+    });
+    let record = Carried(record);
+    with_state(this, move |list, _| clear_rtv_on(list, record.take(), &color, count, rects.as_deref()));
+}
+
+fn clear_rtv_on(
+    list: &crate::host::HostList,
+    record: crate::descriptor::RtvRecord,
+    color: &[f32; 4],
+    count: u32,
+    rects: Option<&[Rect]>,
+) {
+    let _ = count;
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
-    // SAFETY: the title passes four floats (null is tolerated).
-    let Some(color) = (unsafe { color.as_ref() }) else {
-        return;
-    };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
-        // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-    });
+    // (Laid out as the host's.)
+    // SAFETY: the same four i32 fields, repr(C).
+    let rects = rects.map(|r| unsafe { std::slice::from_raw_parts(r.as_ptr().cast(), r.len()) });
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -2048,21 +2065,37 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-    else {
+    // As [`clear_rtv`]: taken now, cleared through the queue.
+    let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
+    let rects: Option<Vec<Rect>> = (count > 0 && !rects.is_null()).then(|| {
+        // SAFETY: the title passes `count` rectangles.
+        unsafe { std::slice::from_raw_parts(rects, count as usize) }.to_vec()
+    });
+    let record = Carried(record);
+    with_state(this, move |list, _| clear_dsv_on(list, record.take(), flags, depth, stencil, count, rects.as_deref()));
+}
+
+fn clear_dsv_on(
+    list: &crate::host::HostList,
+    record: crate::descriptor::RtvRecord,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: Option<&[Rect]>,
+) {
+    let _ = count;
+    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
-        // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-    });
+    // SAFETY: the same four i32 fields, repr(C), laid out as the host's.
+    let rects = rects.map(|r| unsafe { std::slice::from_raw_parts(r.as_ptr().cast(), r.len()) });
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -2866,6 +2899,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    // Read now (the groups are the title's memory for the call only), passed
+    // through the queue.
+    #[cfg(not(feature = "diagnostics"))]
+    if count > 0 && crate::perf_flags::defer_record() {
+        let read = Carried(crate::barriers::title_groups_read(count, groups));
+        with_state(this, move |list, _| {
+            crate::barriers::title_groups_record(list, read.take());
+        });
+        return;
+    }
     if count > 0
         && let Some(list) = host_list(this)
     {
@@ -2920,7 +2963,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
-    if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
+    if address != 0 && crate::host::late() && host_list_raw(this).is_some() && waited(address, bytes) {
         crate::queues::write(crate::queues::WRITE_WAITED);
         end_at_write(this, address, what, bytes);
         return;
@@ -2947,6 +2990,10 @@ fn value_written(this: This, address: u64, value: u64) {
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
+        return;
+    }
+    if crate::perf_flags::defer_record() && host_list_raw(this).is_some() {
+        with_state(this, move |list, _| defer_write_on(list, address, what, bytes));
         return;
     }
     if let Some(list) = host_list(this) {
