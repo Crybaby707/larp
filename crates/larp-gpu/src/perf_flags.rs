@@ -67,19 +67,30 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// Opt-in (`LARP_DEFER_RECORD=1` or `on`): the title's commands go through a
-/// queue on their list (`crate::list::with_state`) before they reach the
-/// host list. For now the queue runs at once, on the title's thread.
-pub(crate) fn defer_record() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DEFER_RECORD")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "1" || v == "on");
-        tracing::info!(on, "perf: title commands through a queue on their list (LARP_DEFER_RECORD)");
-        on
+/// Opt-in (`LARP_DEFER_RECORD`): the title's commands go through a queue on
+/// their list (`crate::list::with_state`) before they reach the host list.
+/// `1`/`on`: the queue runs at once, on the title's thread; `lazy`: it runs
+/// only when something reads the host list (a barrier, a copy, the close),
+/// still on the title's thread.
+fn defer_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_DEFER_RECORD").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on") => 1,
+            Some("2" | "lazy") => 2,
+            _ => 0,
+        };
+        tracing::info!(mode, "perf: title commands through a queue on their list (LARP_DEFER_RECORD; 1 at once, 2 lazy)");
+        mode
     })
+}
+
+pub(crate) fn defer_record() -> bool {
+    defer_mode() != 0
+}
+
+pub(crate) fn defer_lazy() -> bool {
+    defer_mode() == 2
 }
 
 #[cfg(test)]

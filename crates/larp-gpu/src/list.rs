@@ -199,7 +199,9 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let queued = unsafe { &(*this.cast::<List>()).queued };
     queued.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    drain(this);
+    if !crate::perf_flags::defer_lazy() {
+        drain(this);
+    }
 }
 
 /// Runs the commands queued on a title list ([`with_state`]), in order:
@@ -2226,11 +2228,17 @@ mod state {
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, move |_, s| s.set_table(true, slot, handle));
+        // The thread's fill note, taken as the title binds (a queued
+        // command may run after the thread's next fill).
+        let noted = crate::tablefill::noted(handle);
+        with_state(this, move |_, s| s.set_table(true, slot, handle, noted));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, move |_, s| s.set_table(false, slot, handle));
+        // The thread's fill note, taken as the title binds (a queued
+        // command may run after the thread's next fill).
+        let noted = crate::tablefill::noted(handle);
+        with_state(this, move |_, s| s.set_table(false, slot, handle, noted));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state(this, move |_, s| s.set_constants(true, slot, &[value], offset));
