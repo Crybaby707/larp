@@ -1038,6 +1038,9 @@ pub(crate) fn title_groups_record(list: &HostList, read: Read) -> bool {
         list.twin_out(&read.copies[*at], twin, *sub);
     }
     if !(read.kept.is_empty() && read.textures.is_empty()) {
+        if !read.kept.is_empty() {
+            list.noted_barrier();
+        }
         record(&list.list7, &read.kept, &read.textures);
     }
     for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
