@@ -3089,6 +3089,8 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     if !forward || this.is_null() {
         return;
     }
+    // What is queued goes ahead of the marker.
+    drain(this);
     // SAFETY: `this` is non-null and points to one of our live `List`s.
     let list = unsafe { &*this.cast::<List>() };
     let Some(host) = list.host.as_ref() else {
@@ -3324,6 +3326,8 @@ mod pix_table_tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
+            queued: Default::default(),
+            scheduled: Default::default(),
             host: Some(host),
             state: Default::default(),
             earlier: Vec::new(),
