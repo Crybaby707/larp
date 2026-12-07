@@ -67,6 +67,21 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Opt-in (`LARP_DEFER_RECORD=1` or `on`): the title's commands go through a
+/// queue on their list (`crate::list::with_state`) before they reach the
+/// host list. For now the queue runs at once, on the title's thread.
+pub(crate) fn defer_record() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFER_RECORD")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| v == "1" || v == "on");
+        tracing::info!(on, "perf: title commands through a queue on their list (LARP_DEFER_RECORD)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

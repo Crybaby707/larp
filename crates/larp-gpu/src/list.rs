@@ -115,6 +115,9 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Commands recorded and not yet run on the host list ([`with_state`],
+    /// `LARP_DEFER_RECORD`), in order.
+    queued: std::sync::Mutex<Vec<Op>>,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -166,10 +169,65 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// A command of the title's for its host list, run later in order
+/// ([`with_state`]).
+type Op = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
+
+/// A value of the title's that a queued command carries as it is, unread
+/// until the command runs: an object handle of the layer's own (a pipeline,
+/// a heap), whose lifetime the command's run answers for.
+pub(crate) struct Carried<T>(pub(crate) T);
+// SAFETY: handles of the layer's objects, used under the list's order.
+unsafe impl<T> Send for Carried<T> {}
+impl<T> Carried<T> {
+    pub(crate) fn take(self) -> T {
+        self.0
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+/// is a host GPU. With `LARP_DEFER_RECORD` the command is queued on the
+/// list and the queue run ([`drain`]); `f` owns all it reads of the
+/// title's call.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send + 'static) {
+    if !crate::perf_flags::defer_record() {
+        return with_state_now(this, f);
+    }
+    if host_list_raw(this).is_none() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let queued = unsafe { &(*this.cast::<List>()).queued };
+    queued.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    drain(this);
+}
+
+/// Runs the commands queued on a title list ([`with_state`]), in order:
+/// before anything reads or records its host list but through the queue.
+pub(crate) fn drain(this: This) {
+    if this.is_null() || !crate::perf_flags::defer_record() {
+        return;
+    }
+    let Some(list) = host_list_raw(this) else { return };
+    // SAFETY: the title passes one of our lists.
+    let title = unsafe { &*this.cast::<List>() };
+    loop {
+        let ops = std::mem::take(&mut *title.queued.lock().unwrap_or_else(|e| e.into_inner()));
+        if ops.is_empty() {
+            return;
+        }
+        let mut state = title.state.lock().unwrap_or_else(|e| e.into_inner());
+        for op in ops {
+            op(list, &mut state);
+        }
+    }
+}
+
+/// [`with_state`] at once, after what is queued: for a call whose answer
+/// the title waits for, or that reads the title's memory as it runs.
+pub(crate) fn with_state_now(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    drain(this);
+    let Some(list) = host_list_raw(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -184,6 +242,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// keeps them: its state goes with its last part.
 pub(crate) fn tables_done(lists: &[This]) {
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -211,8 +270,15 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU: what is
+/// queued on it run first ([`drain`]).
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    drain(this);
+    host_list_raw(this)
+}
+
+/// [`host_list`] without running the queue.
+fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -228,6 +294,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     if this.is_null() {
         return Vec::new();
     }
+    drain(this);
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
@@ -250,6 +317,7 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    drain(this);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -469,6 +537,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
+    drain(this);
     cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
 }
 
@@ -571,6 +640,7 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    drain(this);
     end_at_write_with(
         this,
         address,
@@ -654,6 +724,7 @@ fn waits_in(list: &List) -> bool {
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 pub(crate) fn cut_list(this: This) -> bool {
+    drain(this);
     if this.is_null() {
         return false;
     }
@@ -683,6 +754,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -789,6 +861,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -911,6 +984,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        queued: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
@@ -970,6 +1044,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // What the last recording queued, run before the list is cleared.
+    drain(this);
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
@@ -993,7 +1069,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state(this, |host, state| {
+    with_state_now(this, move |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -2018,7 +2094,8 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    let pipeline = Carried(pipeline);
+    with_state(this, move |_, state| state.set_pipeline(pipeline.take()));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2085,7 +2162,8 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    let address = at as u64;
+    with_state(this, move |_, s| s.upload_block(address, size));
     at
 }
 
@@ -2112,7 +2190,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state(this, move |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2121,39 +2199,41 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        let viewports = items(viewports, count).to_vec();
+        with_state(this, move |list, s| s.set_viewports(list, &viewports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        let rects = items(rects, count).to_vec();
+        with_state(this, move |list, s| s.set_scissors(list, &rects));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        // SAFETY: the title passes four floats or null.
+        let factor = unsafe { factor.as_ref() }.copied();
+        with_state(this, move |list, s| s.set_blend_factor(list, factor.as_ref()));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state(this, move |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state(this, move |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        with_state(this, move |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        let heaps = super::Carried(items(heaps, count).to_vec());
+        with_state(this, move |_, s| s.set_heaps(&heaps.take()));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_state(this, move |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state(this, move |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state(this, move |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2161,7 +2241,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state(this, move |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2171,9 +2251,8 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(true, slot, items(values, count), offset)
-        });
+        let values = items(values, count).to_vec();
+        with_state(this, move |_, s| s.set_constants(true, slot, &values, offset));
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -2183,22 +2262,21 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
-        });
+        let values = items(values, count).to_vec();
+        with_state(this, move |_, s| s.set_constants(false, slot, &values, offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        with_state(this, move |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        with_state(this, move |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2221,27 +2299,28 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, move |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, move |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, move |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, move |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        let view = unsafe { view.as_ref() }.copied();
+        with_state(this, move |_, s| s.set_index_buffer(view.as_ref()));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2250,12 +2329,10 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
-            if views.is_null() {
-                s.clear_vertex_buffers(start, count);
-            } else {
-                s.set_vertex_buffers(start, items(views, count));
-            }
+        let views = (!views.is_null()).then(|| items(views, count).to_vec());
+        with_state(this, move |_, s| match &views {
+            None => s.clear_vertex_buffers(start, count),
+            Some(views) => s.set_vertex_buffers(start, views),
         });
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
@@ -2302,7 +2379,8 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        let handles = handles.to_vec();
+        with_state(this, move |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2313,19 +2391,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state(this, move |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state(this, move |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state(this, move |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2336,7 +2414,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, move |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2355,7 +2433,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, move |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2367,7 +2445,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state(this, move |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2405,17 +2483,21 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let counted = !count.is_null();
+    let signature = signature as usize;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+        with_state(this, move |list, s| {
+            let ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
+            }
+            if !ran {
+                indirect_dropped(signature, stride, max, Some(address), counted);
             }
         });
     } else {
@@ -2425,21 +2507,24 @@ extern "system" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+        indirect_dropped(signature, stride, max, address, counted);
     }
-    if ran {
-        return;
-    }
+}
+
+/// An indirect execution not run: counted, and said once per signature.
+fn indirect_dropped(signature: usize, stride: u32, max: u32, address: Option<u64>, counted: bool) {
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if !seen.contains(&signature) {
+        seen.push(signature);
+        let args = crate::signature::layout(signature as This).map(|(_, args)| format!("{args:?}"));
         tracing::warn!(
             stride,
-            ?args,
+            args = args.as_deref().unwrap_or("?"),
             max,
             address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
+            counted,
             "indirect execution: dropped (said once per signature)"
         );
     }
